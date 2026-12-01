@@ -1,10 +1,12 @@
 import contextlib
+import datetime
 import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 
 import netguard  # noqa: F401  (blocks the network)
@@ -289,6 +291,267 @@ class FailureRulesTest(CollectCase):
             code, _, err = self.run_collect(paged(rows_for(2)), "--first-run")
         self.assert_untouched(before, code, 2)
         self.assertIn("seen.json", err)
+
+
+def json_envelope(code):
+    header = {"errMsg": "HTTP_ERROR", "returnAuthMsg": "HTTP 에러", "returnReasonCode": code}
+    return json.dumps({"OpenAPI_ServiceResponse": {"cmmMsgHeader": header}}, ensure_ascii=False).encode("utf-8")
+
+
+def fail_lines(text):
+    return [line for line in text.splitlines() if line.startswith("fail: ")]
+
+
+KEY_FORMS = (FAKE_KEY, urllib.parse.quote(FAKE_KEY, safe=""), urllib.parse.quote_plus(FAKE_KEY), "serviceKey=")
+
+
+class FailLineTest(CollectCase):
+    """A16: every failing exit prints one bounded `fail: ` line the workflow can lift."""
+
+    def assert_one_fail_line(self, out, err, expected):
+        lines = fail_lines(out + err)
+        self.assertEqual(lines, [expected])
+        return lines[0]
+
+    def assert_clean(self, line):
+        self.assertLessEqual(len(line), 200)
+        self.assertFalse(any(ord(char) < 32 or 127 <= ord(char) < 160 for char in line), repr(line))
+        for form in KEY_FORMS:
+            self.assertNotIn(form, line)
+
+    def test_all_apt_months_failing_with_a_code_fail_the_run(self):
+        # A16 wrote this with the JSON envelope 04; since A15 that API is down instead (ProviderDownRunTest),
+        # so an ordinary result code 04 in a <response> page carries the failure case now.
+        before = self.seed_out()
+        body = rtms_body([]).replace(b"<resultCode>000<", b"<resultCode>04<")
+        transport = paged(rows_for(1), rtms=lambda url, i: ok(body))
+        code, out, err = self.run_collect(transport, "--first-run")
+        self.assertEqual(code, 1)
+        self.assertEqual(snapshot(self.out), before)
+        self.assertIn("real-transaction months failed — apt: 2 of 2", err)          # the existing message stays
+        self.assertIn("apt fetched 0 failed 2 deferred 10 code 04", err)
+        self.assert_clean(self.assert_one_fail_line(out, err, "fail: rtms apt 2/2 failed (resultCode 04)"))
+
+    def test_all_apt_months_answering_the_json_envelope_04_are_down_not_failed(self):
+        transport = paged(rows_for(1), rtms=lambda url, i: ok(json_envelope("04")))
+        code, out, err = self.run_collect(transport, "--first-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fail_lines(out + err), [])
+        self.assertIn("rtms down: apt(04,1d)\n", out)
+        self.assertEqual(sum(1 for url in transport.urls if is_rtms(url)), 6)       # 3 months x 2 tries, then stop
+
+    def test_other_collect_error_names_its_class_and_message(self):
+        code, out, err = self.run_collect(paged(rows_for(1500), fail_page=2), "--first-run")
+        self.assertEqual(code, 1)
+        self.assertIn("getRlstCltrList2 failed: HTTP 500", err)
+        self.assert_one_fail_line(out, err, "fail: ApiError: getRlstCltrList2 failed: HTTP 500")
+
+    def test_validation_failure_exit_2(self):
+        self.first_run_into_prev(rows_for(10))
+        code, out, err = self.run_collect(paged(rows_for(5)), "--prev", self.prev, now=NEXT_DAY)
+        self.assertEqual(code, 2)
+        self.assert_one_fail_line(out, err, "fail: ValidationFailed: item count fell more than 40%: 10 -> 5")
+
+    def test_unexpected_exception_gives_only_its_class(self):
+        with mock.patch.object(collect, "_collect", side_effect=KeyError("boom " + FAKE_KEY)):
+            code, out, err = self.run_collect(paged(rows_for(1)), "--first-run")
+        self.assertEqual(code, 3)
+        self.assertNotIn("boom", fail_lines(err)[0])
+        self.assertIn("Traceback", err)                                              # the existing output stays
+        self.assert_one_fail_line(out, err, "fail: unexpected KeyError")
+        self.assertTrue(err.startswith("fail: unexpected KeyError\n"), err[:80])     # before the traceback
+
+    def test_usage_error_also_gets_a_fail_line(self):
+        code, out, err = self.run_collect(paged(rows_for(1)))
+        self.assertEqual(code, 64)
+        line = "fail: UsageError: give exactly one of --prev DIR or --first-run"
+        self.assert_one_fail_line(out, err, line)
+        self.assertTrue(err.startswith(line + "\n"), err[:120])                      # before the usage text
+
+    def test_long_message_is_cut_to_200_after_redaction(self):
+        for position in range(150, 205, 3):              # the key straddles the cut at some position
+            message = "x" * position + FAKE_KEY + " serviceKey=abc " + "y" * 300
+            with mock.patch.object(collect, "_collect", side_effect=collect.ValidationFailed(message)):
+                code, out, err = self.run_collect(paged(rows_for(1)), "--first-run")
+            self.assertEqual(code, 2)
+            (line,) = fail_lines(out + err)
+            self.assert_clean(line)
+            self.assertTrue(line.startswith("fail: ValidationFailed: xxx"))
+            self.assertEqual(len(line), 200)
+            self.assertNotIn(FAKE_KEY[:12], line)
+
+    def test_control_characters_and_line_breaks_never_reach_the_line(self):
+        message = "a\nfail: injected\r\x1b[31mred\x00\tb c\x85d"
+        with mock.patch.object(collect, "_collect", side_effect=collect.ValidationFailed(message)):
+            code, out, err = self.run_collect(paged(rows_for(1)), "--first-run")
+        line = fail_lines(out + err)[0]                 # the workflow lifts the first match
+        self.assertTrue(err.startswith(line + "\n"))    # printed before the (unchanged) error output
+        self.assert_clean(line)
+        self.assertNotIn(" ", line)
+        self.assertEqual(line, "fail: ValidationFailed: a fail: injected [31mred b c d")
+
+    def test_success_prints_no_fail_line(self):
+        code, out, err = self.run_collect(paged(rows_for(2)), "--first-run")
+        self.assertEqual(code, 0)
+        self.assertEqual(fail_lines(out + err), [])
+
+
+USAGE_OF = {"apt": ("10200", "10201", "주거용건물", "아파트"), "rh": ("10200", "10203", "주거용건물", "빌라"),
+            "offi": ("10500", "10503", "용도복합용건물", "오피스텔"), "land": ("10100", "10101", "토지", "대지"),
+            "sh": ("10200", "10204", "주거용건물", "단독주택"),
+            "nrg": ("10300", "10301", "상가용및업무용건물", "근린생활시설"),
+            "indu": ("10400", "10401", "산업용및기타특수용건물", "공장시설")}
+DAY3, DAY4 = "2026-11-03T20:10:00Z", "2026-11-04T20:10:00Z"     # 2026-11-04 / 11-05 KST
+
+
+def seven_rows():
+    """One item per MOLIT API, all in 종로구 청운동 (one pair each)."""
+    return [raw_row(key=f"2025-00000-{i:03d}", cltrUsgMclsCtgrId=mid, cltrUsgSclsCtgrId=small,
+                    cltrUsgMclsCtgrNm=mid_name, cltrUsgSclsCtgrNm=small_name,
+                    cltrBidBgngDt="202611091000", cltrBidEndDt="202611111700")
+            for i, (mid, small, mid_name, small_name) in enumerate(USAGE_OF.values())]
+
+
+def api_of(url):
+    return next(api for api, endpoint in rtms_client.ENDPOINTS.items() if url.startswith(endpoint.url + "?"))
+
+
+def molit(down=(), answers=None):
+    """MOLIT answers: the JSON envelope 04 for [down] APIs, [answers][(api, ym)] if given, else deals."""
+    def handler(url, i):
+        api, ym = api_of(url), url.split("DEAL_YMD=")[1][:6]
+        if answers and (api, ym) in answers:
+            return answers[(api, ym)]
+        return ok(json_envelope("04")) if api in down else same_building_deals(url, i)
+    return handler
+
+
+def failed_sum(log):
+    """The workflow's `failed=` sum: grep -o '^rtms [a-z]*: .* failed=[0-9]*' | sed 's/.*failed=//'."""
+    import re
+    found = (re.match(r"rtms [a-z]*: .* failed=[0-9]*", line) for line in log.splitlines())
+    return sum(int(match.group().rsplit("failed=", 1)[1]) for match in found if match)
+
+
+class ProviderDownRunTest(CollectCase):
+    """A15 end to end: a provider-down API keeps yesterday's months and the copy is still published."""
+
+    def day(self, rtms, now, *args):
+        code, out, err = self.run_collect(paged(seven_rows(), rtms=rtms), *args, now=now)
+        return code, out, err, snapshot(self.out) if code == 0 else None
+
+    def first_day_into_prev(self):
+        code, out, err, _ = self.day(molit(), NOW, "--first-run")
+        self.assertEqual(code, 0, err)
+        for api in rtms_client.ENDPOINTS:
+            self.assertIn(f"rtms {api}: pairs=1 cached=12/12", out)
+        os.rename(self.out, self.prev)
+
+    def move_out_to_prev(self):
+        shutil.rmtree(self.prev)
+        os.rename(self.out, self.prev)
+
+    def api_files(self, folder, api=None):
+        prefix = os.path.join("cache", "rtms", *([api] if api else [])) + os.sep
+        return {path: data for path, data in snapshot(folder).items() if path.startswith(prefix)}
+
+    def state(self, files):
+        return json.loads(files[os.path.join("cache", "backfill_state.json")])
+
+    def assert_valid_tree(self, now):
+        from collector import validate_output
+        from collector.region_index import RegionIndex
+        moment = collect._parse_now(now)
+        self.assertEqual(validate_output.tree_problems(validate_output.read_tree(self.out), moment,
+                                                       RegionIndex.load()), [])
+
+    def assert_no_key(self, out, err, files):
+        for form in KEY_FORMS:
+            self.assertNotIn(form, out + err)
+            self.assertFalse(any(form.encode() in data for data in files.values()), form)
+
+    def test_a_one_api_down_publishes_and_keeps_its_months(self):
+        self.first_day_into_prev()
+        code, out, err, files = self.day(molit(down={"apt"}), NEXT_DAY, "--prev", self.prev)
+        self.assertEqual(code, 0, err)
+        self.assert_valid_tree(NEXT_DAY)
+        entry = self.state(files)["apis"]["apt"]
+        self.assertEqual((entry["blocked"], entry["down"], entry["downSince"], entry["failed"]),
+                         ("down", 2, "2026-11-03", 0))
+        self.assertEqual(self.api_files(self.out, "apt"), self.api_files(self.prev, "apt"))     # byte for byte
+        self.assertNotEqual(self.api_files(self.out, "rh"), self.api_files(self.prev, "rh"))   # others refreshed
+        self.assertIn("rtms down: apt(04,1d)\n", out)
+        self.assertIn("blocked=down calls=4 down=2\n", out)
+        self.assertEqual(fail_lines(out + err), [])
+        self.assertEqual(failed_sum(out + err), 0)
+        self.assert_no_key(out, err, files)
+
+    def test_b_down_days_count_and_clear_on_recovery(self):
+        self.first_day_into_prev()
+        code, _, err, _ = self.day(molit(down={"apt"}), NEXT_DAY, "--prev", self.prev)
+        self.assertEqual(code, 0, err)
+        self.move_out_to_prev()
+        code, out, err, files = self.day(molit(down={"apt"}), DAY3, "--prev", self.prev)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(files)["apis"]["apt"]["downSince"], "2026-11-03")
+        self.assertIn("rtms down: apt(04,2d)\n", out)
+        self.move_out_to_prev()
+        code, out, err, files = self.day(molit(), DAY4, "--prev", self.prev)
+        self.assertEqual(code, 0, err)
+        entry = self.state(files)["apis"]["apt"]
+        self.assertEqual((entry["blocked"], entry["down"], entry["downSince"], entry["fetched"]), (None, 0, None, 2))
+        self.assertNotIn("rtms down:", out)
+        changed = sorted(os.path.basename(path) for path, data in self.api_files(self.out, "apt").items()
+                         if data != self.api_files(self.prev, "apt").get(path))
+        self.assertEqual(changed, ["202610.json", "202611.json"])
+
+    def test_c_all_seven_down_still_publishes(self):
+        self.first_day_into_prev()
+        code, out, err, files = self.day(molit(down=set(rtms_client.ENDPOINTS)), NEXT_DAY, "--prev", self.prev)
+        self.assertEqual(code, 0, err)
+        self.assert_valid_tree(NEXT_DAY)
+        self.assertIn("rtms down: apt(04,1d) rh(04,1d) offi(04,1d) land(04,1d) sh(04,1d) nrg(04,1d) indu(04,1d)\n",
+                      out)
+        self.assertEqual(self.api_files(self.out), self.api_files(self.prev))
+        self.assertEqual({entry["downSince"] for entry in self.state(files)["apis"].values()}, {"2026-11-03"})
+        self.assertEqual(fail_lines(out + err), [])
+        self.assert_no_key(out, err, files)
+
+    def test_d_04_mixed_with_another_failure_fails_as_before(self):
+        self.first_day_into_prev()
+        before = self.seed_out()
+        answers = {("apt", "202611"): ok(json_envelope("04")), ("apt", "202610"): Response(500, b"")}
+        code, out, err, _ = self.day(molit(answers=answers), NEXT_DAY, "--prev", self.prev)
+        self.assertEqual(code, 1)
+        self.assertEqual(snapshot(self.out), before)
+        self.assertEqual(fail_lines(out + err), ["fail: rtms apt 2/2 failed (resultCode 04)"])
+
+    def test_d_fetched_months_then_04_fails_as_before(self):
+        before = self.seed_out()
+        months = rtms_cache.window(datetime.date(2026, 11, 2), 12)
+        answers = {("apt", ym): ok(json_envelope("04")) for ym in months[1:]}     # the current month answers
+        code, out, err, _ = self.day(molit(answers=answers), NOW, "--first-run")
+        self.assertEqual(code, 1)
+        self.assertEqual(snapshot(self.out), before)
+        # 84 planned months: the 9th failure passes 10% and stops every API
+        self.assertEqual(fail_lines(out + err), ["fail: rtms apt 9/10 failed (resultCode 04)"])
+
+    def test_e_old_format_or_garbage_previous_state_loads_and_runs(self):
+        self.first_day_into_prev()
+        path = os.path.join(self.prev, "cache", "backfill_state.json")
+        with open(path, encoding="utf-8") as handle:
+            current = json.load(handle)
+        old = {**current, "apis": {api: {k: v for k, v in entry.items() if k not in ("down", "downSince")}
+                                   for api, entry in current["apis"].items()}}
+        variants = [json.dumps(old), "[]", "not json", json.dumps({"apis": {"apt": {"blocked": "down",
+                                                                                     "downSince": "garbage"}}})]
+        for text in variants:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            code, out, err, files = self.day(molit(down={"apt"}), NEXT_DAY, "--prev", self.prev)
+            self.assertEqual(code, 0, (text, err))
+            self.assertEqual(self.state(files)["apis"]["apt"]["downSince"], "2026-11-03", text)
+            shutil.rmtree(self.out)
 
 
 class FixtureTransportTest(unittest.TestCase):

@@ -54,4 +54,11 @@ class ValidationFailed(CollectError):
 
 
 class RtmsFailed(CollectError):
-    """D29 ②: too many real-transaction months failed in one run."""
+    """D29 ②: too many real-transaction months failed in one run.
+
+    `summary` is the short per-API reason for the workflow's `fail:` line (A16).
+    """
+
+    def __init__(self, message: str, summary: str | None = None) -> None:
+        self.summary = summary
+        super().__init__(message)

@@ -8,7 +8,9 @@ transaction cache refresh/backfill and comparison (Phase 3, compare_hook)
 -> day-to-day history -> render -> validate -> write. Nothing under --out changes unless every
 step passed (D29 ⑤). Exit codes: 0 success, 1 call failure (or missing
 key), 2 validation failure, 3 collector bug (unexpected exception; the
-traceback is logged with the key redacted), 64 usage error.
+traceback is logged with the key redacted), 64 usage error. Every failing
+exit also prints one `fail: <reason>` line (A16, at most 200 characters,
+key redacted) that the workflow passes on to the Telegram notice.
 
 `--offline-fixtures DIR` reads `onbid_p<N>.json` pages and MOLIT pages
 `rtms_<api>_<LAWD_CD>_<yyyymm>.xml` (`..._p<N>.xml` for page N > 1) from DIR
@@ -27,6 +29,7 @@ import re
 import sys
 import time
 import traceback
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from typing import Callable, Mapping
@@ -39,7 +42,7 @@ from collector.config import (
     KEY_ENV, KST, MAX_DAILY_DECREASE, MAX_PROVINCE_DECREASE, ONBID_TPS, PROVINCE_GUARD_MIN,
     RTMS_BACKFILL_SECONDS, RTMS_STAGE_SECONDS, RTMS_TPS,
 )
-from collector.errors import EXIT_BUG, EXIT_OK, EXIT_USAGE, CollectError, ValidationFailed
+from collector.errors import EXIT_BUG, EXIT_OK, EXIT_USAGE, CollectError, RtmsFailed, ValidationFailed
 from collector.http_client import ApiClient, Response, Transport, urllib_transport
 from collector.normalize_item import Context, NormalizeResult
 
@@ -125,6 +128,25 @@ def fixture_transport(folder: str) -> Transport:
     return transport
 
 
+FAIL_PREFIX = "fail: "
+FAIL_LINE_LIMIT = 200
+_UNPRINTABLE = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def fail_line(reason: str, key: str | None) -> str:
+    """A16: `fail: <reason>` on one line; redacted before it is cut, so no partial key survives."""
+    text = "".join(" " if unicodedata.category(char) in _UNPRINTABLE else char
+                   for char in key_guard.redact(reason, key))
+    return " ".join((FAIL_PREFIX + text).split())[:FAIL_LINE_LIMIT].rstrip()
+
+
+def fail_reason(error: BaseException) -> str:
+    """RtmsFailed: its per-API summary; other CollectErrors: class and message."""
+    if isinstance(error, RtmsFailed) and error.summary:
+        return error.summary
+    return f"{type(error).__name__}: {error}"
+
+
 class Log:
     """stdout for progress, stderr for errors; both pass through redact."""
 
@@ -136,6 +158,11 @@ class Log:
 
     def error(self, message: str) -> None:
         print(key_guard.redact(message, self._key), file=sys.stderr, flush=True)
+
+    def fail(self, reason: str) -> None:
+        """The one `fail: ` line of a failing exit (A16); printed before the error
+        itself, so the workflow's first `^fail: ` match is always this line."""
+        self.error(fail_line(reason, self._key))
 
 
 def _report(result: NormalizeResult, log: Log) -> None:
@@ -244,14 +271,17 @@ def main(argv: list[str], env: Mapping[str, str] | None = None, transport: Trans
     try:
         opts = parse_args(argv)
     except UsageError as error:
+        log.fail(fail_reason(error))
         log.error(f"usage error: {error}")
         return EXIT_USAGE
     try:
         return _collect(opts, env, transport, log, sleep, clock)
     except CollectError as error:
+        log.fail(fail_reason(error))
         log.error(str(error))
         return error.exit_code
     except Exception as error:  # noqa: BLE001 - a collector bug: exit 3, traceback redacted
+        log.fail(f"unexpected {type(error).__name__}")
         log.error(f"collector stopped: unexpected {type(error).__name__}\n{traceback.format_exc()}")
         return EXIT_BUG
 

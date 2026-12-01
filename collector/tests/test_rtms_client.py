@@ -1,3 +1,4 @@
+import json
 import unittest
 import urllib.parse
 
@@ -110,6 +111,87 @@ class StrictXmlTest(unittest.TestCase):
         for body in (b"", b"{}", b"<response><header>", b"<other/>"):
             with self.assertRaises(ApiError):
                 rtms_client.parse_page(body, "op")
+
+
+def json_envelope(code="04", err="HTTP_ERROR", auth="HTTP 에러"):
+    """The data.go.kr gateway error envelope as JSON (shape seen in the A16 outage)."""
+    header = {"errMsg": err, "returnAuthMsg": auth, "returnReasonCode": code}
+    return json.dumps({"OpenAPI_ServiceResponse": {"cmmMsgHeader": header}}, ensure_ascii=False).encode("utf-8")
+
+
+def xml_envelope(code="04", err="HTTP_ERROR"):
+    return (f"<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>{err}</errMsg><returnAuthMsg>HTTP 에러"
+            f"</returnAuthMsg><returnReasonCode>{code}</returnReasonCode></cmmMsgHeader>"
+            "</OpenAPI_ServiceResponse>").encode("utf-8")
+
+
+class JsonEnvelopeTest(unittest.TestCase):
+    """A16: the gateway answers `Accept: application/json` with a JSON envelope."""
+
+    def refused(self, body):
+        with self.assertRaises(ApiError) as caught:
+            rtms_client.parse_page(body, "op")
+        return caught.exception
+
+    def test_observed_outage_body_gives_code_04(self):
+        body = (b'{"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"errMsg": "HTTP_ERROR", '
+                b'"returnAuthMsg": "HTTP \xec\x97\x90\xeb\x9f\xac", "returnReasonCode": "04"}}}')
+        error = self.refused(body)
+        self.assertEqual((error.status, error.result_code), (200, "04"))
+        self.assertEqual(error.reason, "gateway error (HTTP_ERROR)")
+        self.assertEqual(str(error), "op failed: HTTP 200, resultCode 04, gateway error (HTTP_ERROR)")
+
+    def test_json_and_xml_envelopes_raise_the_same_kind(self):
+        for code in ("04", "22", "30"):
+            from_json, from_xml = self.refused(json_envelope(code)), self.refused(xml_envelope(code))
+            self.assertIs(type(from_json), type(from_xml))
+            self.assertEqual((from_json.result_code, from_json.reason), (code, "gateway error (HTTP_ERROR)"))
+            self.assertEqual((from_xml.result_code, from_xml.reason), (code, "gateway error (HTTP_ERROR)"))
+
+    def test_xml_key_envelope_still_works(self):
+        error = self.refused(read_raw("error_rtms_rh_fake_key.xml"))
+        self.assertEqual((error.result_code, error.reason),
+                         ("30", "gateway error (SERVICE_KEY_IS_NOT_REGISTERED_ERROR)"))
+
+    def test_unsafe_err_msg_is_left_out(self):
+        for err in ("http_error", "HTTP ERROR", "HTTP_ERROR\n", "A" * 41, "https://x?serviceKey=" + FAKE_KEY, 4, None,
+                    ["HTTP_ERROR"], "에러"):
+            error = self.refused(json_envelope(err=err))
+            self.assertEqual((error.result_code, error.reason), ("04", "gateway error"), err)
+        self.assertEqual(self.refused(json_envelope(err="A" * 40)).reason, f"gateway error ({'A' * 40})")
+        self.assertEqual(self.refused(xml_envelope(err="bad msg")).reason, "gateway error")
+
+    def test_envelope_code_must_be_a_safe_string(self):
+        for code in (4, "4 4", "x" * 11, None, "", ["04"], "https://x"):
+            self.assertIsNone(self.refused(json_envelope(code=code)).result_code, code)
+
+    def test_other_json_is_refused_without_a_code(self):
+        bodies = [b"{}", b'{"response": {"header": {"resultCode": "000"}}}',
+                  b'{"header": {"resultCode": "04"}, "body": {"items": [], "totalCount": 0}}',
+                  b'{"result": {"resultCode": "30"}}',
+                  b'{"OpenAPI_ServiceResponse": {"header": {"returnReasonCode": "04"}}}',
+                  b'{"OpenAPI_ServiceResponse": "04"}', b'{"OpenAPI_ServiceResponse": {"cmmMsgHeader": "04"}}',
+                  b'{"response": {"header": {"resultCode": "000"}, '
+                  b'"body": {"items": {"item": []}, "totalCount": "0"}}}']
+        for body in bodies:
+            error = self.refused(body)
+            self.assertIsNone(error.result_code, body)
+            self.assertNotIn("gateway", str(error), body)
+            self.assertIn("JSON", str(error), body)
+
+    def test_malformed_json_is_refused_without_a_code(self):
+        for body in (b"{", b'{"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"returnReasonCode": "04"}}',
+                     b"{'a': 1}", b"{" * 200000, b'{"a": ' + b"[" * 100000 + b"]" * 100000 + b"}"):
+            error = self.refused(body)
+            self.assertIsNone(error.result_code)
+            self.assertIn("JSON", str(error))
+
+    def test_json_must_be_an_object_not_any_value(self):
+        for body in (b"[]", b'"04"', b"4"):
+            self.refused(body)
+
+    def test_body_starting_with_other_text_is_still_not_a_tag(self):
+        self.assertIn("start", str(self.refused(b" " + json_envelope())))
 
 
 class SummaryTest(unittest.TestCase):
@@ -307,6 +389,107 @@ class FetchMonthTest(unittest.TestCase):
                 transport = RecordingTransport(lambda url, i: Response(status, body))
                 result = rtms_client.fetch_month(client(transport), "rh", "11500", "202609", budget(), INDEX)
                 self.assertEqual((result.status, len(transport.urls)), ("auth", 1), (code, status))
+
+    def fetch(self, handler, api="apt"):
+        transport = RecordingTransport(handler)
+        lawd = {"land": "41461"}.get(api, "11500")
+        return rtms_client.fetch_month(client(transport), api, lawd, "202609", budget(), INDEX), transport
+
+    def test_json_envelope_04_after_one_retry_is_provider_down(self):
+        # A15: HTTP 200 + gateway envelope + a code of RTMS_DOWN_CODES, still after the retry.
+        result, transport = self.fetch(lambda url, i: ok(json_envelope("04")))
+        self.assertEqual((result.status, len(transport.urls), result.code), ("down", 2, "04"))
+        self.assertIn("resultCode 04, gateway error (HTTP_ERROR)", result.error)
+        self.assertEqual(result.rows, ())
+
+    def test_xml_envelope_04_is_provider_down_too(self):
+        result, _ = self.fetch(lambda url, i: ok(xml_envelope("04")))
+        self.assertEqual((result.status, result.code), ("down", "04"))
+
+    def test_down_codes_come_from_config(self):
+        from collector import config
+        self.assertEqual((config.RTMS_DOWN_CODES, config.RTMS_DOWN_AFTER), (frozenset({"04"}), 3))
+        for code in ("01", "05", "99", "000"):
+            result, _ = self.fetch(lambda url, i: ok(json_envelope(code)))
+            self.assertEqual((result.status, result.code), ("failed", code), code)
+
+    def test_response_root_with_result_code_04_is_an_ordinary_failure(self):
+        body = rtms_body([]).replace(b"<resultCode>000<", b"<resultCode>04<")
+        result, _ = self.fetch(lambda url, i: ok(body))
+        self.assertEqual((result.status, result.code), ("failed", "04"))
+
+    def test_envelope_04_with_a_non_200_status_is_an_ordinary_failure(self):
+        for status in (500, 502, 503, 404, 403):
+            for body in (json_envelope("04"), xml_envelope("04")):
+                result, transport = self.fetch(lambda url, i: Response(status, body))
+                self.assertEqual((result.status, len(transport.urls), result.code), ("failed", 2, "04"), status)
+
+    def test_unreadable_bodies_are_ordinary_failures(self):
+        for body in (b"", b"{", b"<html>", b'{"header": {"resultCode": "04"}}', b"\xef\xbb\xbf" + json_envelope("04")):
+            result, _ = self.fetch(lambda url, i: ok(body))
+            self.assertEqual(result.status, "failed", body)
+
+    def test_the_last_error_decides(self):
+        first_04 = [ok(json_envelope("04")), Response(500, b"")]
+        result, _ = self.fetch(lambda url, i: first_04[i])
+        self.assertEqual((result.status, result.code), ("failed", None))
+        last_04 = [Response(500, b""), ok(json_envelope("04"))]
+        result, _ = self.fetch(lambda url, i: last_04[i])
+        self.assertEqual((result.status, result.code), ("down", "04"))
+
+    def test_down_on_a_later_page_makes_the_month_down(self):
+        def handler(url, i):
+            if query(url)["pageNo"] == "1":
+                return ok(rtms_body([rtms_item()] * 1000, total=1500))
+            return ok(json_envelope("04"))
+        result, transport = self.fetch(handler)
+        self.assertEqual((result.status, result.rows, len(transport.urls)), ("down", (), 3))
+
+    def test_quota_and_auth_keep_their_status(self):
+        cases = {"quota": [ok(json_envelope("22")), ok(xml_envelope("22")), Response(429, b""),
+                           Response(429, json_envelope("04"))],
+                 "auth": [ok(json_envelope("30")), ok(json_envelope("31")), ok(xml_envelope("32")),
+                          Response(403, json_envelope("30"))]}
+        for status, answers in cases.items():
+            for answer in answers:
+                result, transport = self.fetch(lambda url, i: answer)
+                self.assertEqual((result.status, len(transport.urls)), (status, 1), answer)
+
+    def test_json_envelope_22_is_the_daily_limit(self):
+        transport = RecordingTransport(lambda url, i: ok(json_envelope("22", err="LIMITED_NUMBER_OF_SERVICE_REQUESTS")))
+        result = rtms_client.fetch_month(client(transport), "land", "41461", "202609", budget(), INDEX)
+        self.assertEqual((result.status, len(transport.urls), result.code), ("quota", 1, "22"))
+
+    def test_json_envelope_auth_codes_stop_without_retry(self):
+        for code in ("30", "31", "32"):
+            body = json_envelope(code, err="SERVICE_KEY_IS_NOT_REGISTERED_ERROR")
+            transport = RecordingTransport(lambda url, i: ok(body))
+            result = rtms_client.fetch_month(client(transport), "rh", "11500", "202609", budget(), INDEX)
+            self.assertEqual((result.status, len(transport.urls), result.code), ("auth", 1, code))
+
+    def test_non_envelope_json_fails_without_a_code(self):
+        transport = RecordingTransport(lambda url, i: ok(b'{"header": {"resultCode": "30"}}'))
+        result = rtms_client.fetch_month(client(transport), "rh", "11500", "202609", budget(), INDEX)
+        self.assertEqual((result.status, len(transport.urls), result.code), ("failed", 2, None))
+
+    def test_month_result_code_is_the_last_error(self):
+        bodies = [ok(json_envelope("99")), Response(500, b"")]
+        transport = RecordingTransport(lambda url, i: bodies[i])
+        result = rtms_client.fetch_month(client(transport), "apt", "11500", "202609", budget(), INDEX)
+        self.assertEqual((result.status, result.code), ("failed", None))
+        ok_result = rtms_client.fetch_month(client(RecordingTransport(lambda url, i: ok(rtms_body([])))),
+                                            "apt", "11500", "202609", budget(), INDEX)
+        self.assertIsNone(ok_result.code)
+        self.assertEqual(rtms_client.MonthResult("ok", (), budget()).code, None)    # old call sites still work
+
+    def test_json_envelope_echoing_the_url_keeps_the_key_out(self):
+        def echo(url, i):
+            return ok(json_envelope("04", err=url, auth=url))
+        result = rtms_client.fetch_month(client(RecordingTransport(echo)), "apt", "11500", "202609", budget(), INDEX)
+        self.assertEqual(result.code, "04")
+        self.assertNotIn(FAKE_KEY, result.error)
+        self.assertNotIn("serviceKey", result.error)
+        self.assertNotIn("https", result.error)
 
     def test_errors_carry_no_key(self):
         transport = RecordingTransport(lambda url, i: Response(403, read_raw("error_rtms_rh_fake_key.xml")))

@@ -1,6 +1,7 @@
 import datetime
 import threading
 import unittest
+import unittest.mock
 from types import SimpleNamespace
 
 import netguard  # noqa: F401  (blocks the network)
@@ -230,9 +231,316 @@ class RunTest(unittest.TestCase):
                                {("apt", "12210"): "2026-11-02", ("rh", "11500"): "2026-10-25"})
         self.assertEqual(state["window"], list(WINDOW))
         self.assertEqual(state["apis"]["apt"], {"pairs": 1, "months": 12, "cached": 11, "fetched": 11,
-                                                "failed": 1, "deferred": 0, "blocked": None})
+                                                "failed": 1, "deferred": 0, "blocked": None,
+                                                "down": 0, "downSince": None})
         self.assertEqual(state["apis"]["land"]["pairs"], 0)
         self.assertEqual(state["pairsLastSeen"], {"apt/12210": "2026-11-02", "rh/11500": "2026-10-25"})
+
+
+class CodedFetch:
+    """[answers] maps (api, ym) to (status, code); anything else is ok."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, task, spent):
+        if not spent.can_spend(task.api, 1):
+            return MonthResult("capped", (), spent)
+        spent = spent.spend(task.api)
+        self.calls.append((task.api, task.lawd, task.ym))
+        status, code = self.answers.get((task.api, task.ym), ("ok", None))
+        if status == "ok":
+            return MonthResult("ok", (ROW,), spent)
+        text = f"x failed: HTTP 200, resultCode {code}" if code else "x failed: HTTP 500"
+        return MonthResult(status, (), spent, text, code)
+
+
+def stats_outcome(**by_api):
+    stats = {api: backfill.ApiStats() for api in backfill.RTMS_APIS}
+    return backfill.Outcome({}, budget(), {**stats, **by_api}, ())
+
+
+class FailureReportTest(unittest.TestCase):
+    """A16: say which API failed, how often and with which result code."""
+
+    def test_api_stats_keep_the_most_common_failure_code(self):
+        answers = {("apt", WINDOW[0]): ("failed", "04"), ("apt", WINDOW[1]): ("failed", "04"),
+                   ("apt", WINDOW[2]): ("failed", "99"), ("rh", WINDOW[0]): ("failed", None)}
+        pairs = {("apt", "12210"): 9, ("rh", "11500"): 1, **{("land", f"4100{i}"): 1 for i in range(3)}}
+        outcome = run(backfill.plan(pairs, WINDOW, set()), CodedFetch(answers))     # 60 planned: no cancel
+        self.assertEqual((outcome.stats["apt"].failed, outcome.stats["apt"].code), (3, "04"))
+        self.assertEqual((outcome.stats["rh"].failed, outcome.stats["rh"].code), (1, None))
+        self.assertIsNone(outcome.stats["land"].code)
+
+    def test_code_ties_go_to_the_first_failure_and_no_failure_means_no_code(self):
+        answers = {("apt", WINDOW[0]): ("failed", None), ("apt", WINDOW[1]): ("failed", "04")}
+        outcome = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()), CodedFetch(answers))
+        self.assertIsNone(outcome.stats["apt"].code)
+        answers = {("apt", WINDOW[0]): ("auth", "30")}
+        outcome = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()), CodedFetch(answers))
+        self.assertEqual((outcome.stats["apt"].blocked, outcome.stats["apt"].code), ("auth", "30"))
+        quota = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()),
+                    CodedFetch({("apt", WINDOW[0]): ("quota", "22")}))
+        self.assertIsNone(quota.stats["apt"].code)        # not a failure
+
+    def test_failure_summary_names_each_api_over_half(self):
+        outcome = stats_outcome(apt=backfill.ApiStats(failed=27, code="04"),
+                                rh=backfill.ApiStats(fetched=1, failed=3),
+                                land=backfill.ApiStats(fetched=100, failed=1, code="04"))
+        self.assertEqual(backfill.failure_summary(outcome), "rtms apt 27/27 failed (resultCode 04), rh 3/4 failed")
+
+    def test_failure_summary_for_the_overall_10_percent_rule(self):
+        outcome = stats_outcome(apt=backfill.ApiStats(fetched=10, failed=3, code="04"),
+                                land=backfill.ApiStats(fetched=10, failed=2), rh=backfill.ApiStats(fetched=5))
+        self.assertIsNotNone(backfill.failure_problem(outcome))
+        self.assertEqual(backfill.failure_summary(outcome),
+                         "rtms 5/30 failed in total (more than 10%): apt 3 (resultCode 04), land 2")
+
+    def test_no_problem_no_summary(self):
+        self.assertIsNone(backfill.failure_summary(stats_outcome(apt=backfill.ApiStats(fetched=12))))
+
+    def test_api_counts_list_every_api_in_order(self):
+        outcome = stats_outcome(apt=backfill.ApiStats(failed=27, code="04"),
+                                indu=backfill.ApiStats(fetched=3, deferred=2))
+        text = backfill.api_counts(outcome)
+        self.assertEqual(text, "apt fetched 0 failed 27 deferred 0 code 04, rh fetched 0 failed 0 deferred 0 code -, "
+                               "offi fetched 0 failed 0 deferred 0 code -, land fetched 0 failed 0 deferred 0 code -, "
+                               "sh fetched 0 failed 0 deferred 0 code -, nrg fetched 0 failed 0 deferred 0 code -, "
+                               "indu fetched 3 failed 0 deferred 2 code -")
+        self.assertNotIn("failed=", text)          # the workflow sums `failed=` of `rtms <api>:` lines only
+
+    def test_refresh_failure_message_lists_all_seven_apis(self):
+        from collector import compare_hook
+        from collector.errors import RtmsFailed
+        from collector.region_index import RegionIndex
+        outcome = stats_outcome(apt=backfill.ApiStats(failed=2, code="04"))
+        outcome = backfill.Outcome({}, budget(), outcome.stats, ("apt 12210 202611: x failed: resultCode 04",))
+        with unittest.mock.patch.object(backfill, "run", return_value=outcome):
+            with self.assertRaises(RtmsFailed) as caught:
+                compare_hook.refresh(lambda: None, [item("12210", "apt")], {}, budget(), TODAY, RegionIndex.load(),
+                                     lambda: 0.0)
+        message = str(caught.exception)
+        self.assertTrue(message.startswith("real-transaction months failed — apt: 2 of 2 (more than half); "
+                                           "first failures: apt 12210 202611: x failed: resultCode 04"), message)
+        positions = [message.index(f"{api} fetched ") for api in backfill.RTMS_APIS]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("apt fetched 0 failed 2 deferred 0 code 04", message)
+        self.assertEqual(caught.exception.summary, "rtms apt 2/2 failed (resultCode 04)")
+
+
+DOWN = ("down", "04")
+BIG = {("land", f"4100{i}"): 1 for i in range(4)}     # 48 more planned months: no 10% cancel in these tests
+
+
+def all_down(api, months=WINDOW):
+    return {(api, ym): DOWN for ym in months}
+
+
+class ProviderDownTest(unittest.TestCase):
+    """A15: an API whose gateway answers 04 from the start is down, not failed."""
+
+    def test_down_is_declared_at_three_and_the_api_stops(self):
+        fetch = CodedFetch(all_down("apt"))
+        outcome = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()), fetch)
+        s = outcome.stats["apt"]
+        self.assertEqual((s.fetched, s.failed, s.down, s.blocked, s.code, s.deferred), (0, 0, 3, "down", "04", 0))
+        self.assertEqual(len(fetch.calls), 3)
+        self.assertEqual(len(outcome.errors), 3)                          # the error text is kept
+        self.assertIn("resultCode 04", outcome.errors[0])
+        self.assertIsNone(backfill.failure_problem(outcome))
+        self.assertEqual(outcome.cache, {})
+
+    def test_down_is_declared_at_two_when_the_api_has_only_two_tasks(self):
+        cached = {("apt", "12210", ym) for ym in WINDOW}
+        tasks = backfill.plan({("apt", "12210"): 1}, WINDOW, cached)
+        self.assertEqual(len(tasks), 2)
+        old = {slot: Month(*slot, "2026-11-01", (ROW,)) for slot in cached}
+        outcome = run(tasks, CodedFetch(all_down("apt")), cache=old)
+        self.assertEqual((outcome.stats["apt"].down, outcome.stats["apt"].blocked), (2, "down"))
+        self.assertEqual(outcome.cache, old)                               # yesterday's months stay
+        self.assertIsNone(backfill.failure_problem(outcome))
+
+    def test_one_task_is_declared_at_one(self):
+        cached = {("apt", "12210", ym) for ym in WINDOW[1:]}
+        tasks = [t for t in backfill.plan({("apt", "12210"): 1}, WINDOW, cached) if t.ym == WINDOW[0]]
+        outcome = run(tasks, CodedFetch(all_down("apt")))
+        self.assertEqual((outcome.stats["apt"].down, outcome.stats["apt"].blocked), (1, "down"))
+
+    def test_down_down_then_ok_makes_both_failures_and_the_api_goes_on(self):
+        answers = {("apt", WINDOW[0]): DOWN, ("apt", WINDOW[1]): DOWN}
+        outcome = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(answers))
+        s = outcome.stats["apt"]
+        self.assertEqual((s.fetched, s.failed, s.down, s.blocked, s.code), (10, 2, 0, None, "04"))
+        self.assertIsNone(backfill.failure_problem(outcome))               # 2 of 60
+
+    def test_down_then_another_failure_makes_failures(self):
+        answers = {("apt", WINDOW[0]): DOWN, ("apt", WINDOW[1]): ("failed", None), ("apt", WINDOW[2]): DOWN}
+        outcome = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(answers))
+        s = outcome.stats["apt"]
+        self.assertEqual((s.fetched, s.failed, s.down, s.blocked), (9, 3, 0, None))
+        self.assertEqual(len([e for e in outcome.errors if e.startswith("apt ")]), 3)
+
+    def test_down_then_auth_counts_both_and_blocks_auth(self):
+        answers = {("apt", WINDOW[0]): DOWN, ("apt", WINDOW[1]): ("auth", "30")}
+        outcome = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(answers))
+        s = outcome.stats["apt"]
+        self.assertEqual((s.fetched, s.failed, s.down, s.blocked), (0, 2, 0, "auth"))
+
+    def test_an_api_that_fetched_first_is_never_down(self):
+        answers = all_down("apt", WINDOW[1:])
+        outcome = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(answers))
+        s = outcome.stats["apt"]
+        self.assertEqual((s.fetched, s.down, s.blocked), (1, 0, None))
+        self.assertGreaterEqual(s.failed, 4)                                   # until the 10% cancel
+        self.assertIn("apt", backfill.failure_problem(outcome))
+
+    def test_provisional_downs_then_quota_or_cap_become_failures(self):
+        answers = {("apt", WINDOW[0]): DOWN, ("apt", WINDOW[1]): ("quota", "22")}
+        outcome = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(answers))
+        self.assertEqual((outcome.stats["apt"].failed, outcome.stats["apt"].down, outcome.stats["apt"].blocked),
+                         (1, 0, "quota"))
+        capped = run(backfill.plan({("apt", "12210"): 1, **BIG}, WINDOW, set()), CodedFetch(all_down("apt")),
+                     spent=budget(caps={"apt": 2, "land": 900}))
+        self.assertEqual((capped.stats["apt"].failed, capped.stats["apt"].down, capped.stats["apt"].blocked),
+                         (2, 0, "cap"))
+
+    def test_provisional_downs_left_by_the_deadline_become_failures(self):
+        ticks = iter([0.0, 0.0] + [5000.0] * 50)            # two tasks in time, then past both deadlines
+        outcome = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()), CodedFetch(all_down("apt")),
+                      clock=lambda: next(ticks))
+        s = outcome.stats["apt"]
+        self.assertEqual((s.failed, s.down, s.blocked, s.deferred), (2, 0, None, 10))
+        self.assertIn("apt: 2 of 2", backfill.failure_problem(outcome))
+
+    def test_declared_down_api_never_counts_toward_the_10_percent_cancel(self):
+        cancel = threading.Event()
+        apt_done = threading.Event()
+        rh_calls = []
+
+        def fetch_for(api):
+            if api == "apt":
+                inner = CodedFetch(all_down("apt"))
+                def apt(task, spent):
+                    result = inner(task, spent)
+                    if len(inner.calls) == 3:
+                        apt_done.set()
+                    return result
+                return apt
+            def rh(task, spent):
+                apt_done.wait(5)                             # runs only after apt was declared down
+                rh_calls.append(task)
+                return MonthResult("ok", (ROW,), spent.spend("rh"))
+            return rh
+        tasks = backfill.plan({("apt", "12210"): 1, ("rh", "11500"): 1}, WINDOW, set())   # 24 planned: limit 2.4
+        outcome = run(tasks, None, fetch_for=fetch_for, cancel=cancel)
+        self.assertFalse(cancel.is_set())
+        self.assertEqual((len(rh_calls), outcome.stats["rh"].fetched), (12, 12))
+        self.assertEqual(outcome.stats["apt"].blocked, "down")
+
+    def test_converted_downs_do_count_toward_the_cancel(self):
+        answers = {("apt", WINDOW[0]): DOWN, ("apt", WINDOW[1]): DOWN}
+        outcome = run(backfill.plan({("apt", "12210"): 1}, WINDOW, set()), CodedFetch(answers))
+        # 2 failures pass 10% of 12 once the third month succeeded: the API stops there
+        self.assertEqual((outcome.stats["apt"].fetched, outcome.stats["apt"].failed), (1, 2))
+
+    def test_failure_problem_and_summary_leave_down_apis_out(self):
+        outcome = stats_outcome(apt=backfill.ApiStats(down=3, blocked="down", code="04"),
+                                land=backfill.ApiStats(fetched=20, failed=1))
+        self.assertIsNone(backfill.failure_problem(outcome))
+        self.assertIsNone(backfill.failure_summary(outcome))
+
+    def test_failure_message_skips_down_api_errors_and_marks_the_down_api(self):
+        from collector import compare_hook
+        from collector.errors import RtmsFailed
+        from collector.region_index import RegionIndex
+        stats = stats_outcome(apt=backfill.ApiStats(down=2, blocked="down", code="04"),
+                              rh=backfill.ApiStats(failed=2, code=None)).stats
+        errors = ("apt 12210 202611: x failed: HTTP 200, resultCode 04", "apt 12210 202610: x failed: HTTP 200, "
+                  "resultCode 04", "rh 11500 202611: y failed: HTTP 500", "rh 11500 202610: y failed: HTTP 500")
+        outcome = backfill.Outcome({}, budget(), stats, errors)
+        self.assertEqual(backfill.failure_errors(outcome), errors[2:])
+        with unittest.mock.patch.object(backfill, "run", return_value=outcome):
+            with self.assertRaises(RtmsFailed) as caught:
+                compare_hook.refresh(lambda: None, [item("12210", "apt"), item("11500", "rh")], {}, budget(), TODAY,
+                                     RegionIndex.load(), lambda: 0.0)
+        message = str(caught.exception)
+        self.assertIn("first failures: rh 11500 202611: y failed: HTTP 500 | rh 11500 202610: y failed: HTTP 500;",
+                      message)
+        self.assertNotIn("apt 12210", message)
+        self.assertIn("apt fetched 0 failed 0 deferred 0 code 04 down 2, rh fetched 0 failed 2", message)
+        self.assertEqual(caught.exception.summary, "rtms rh 2/2 failed")
+
+    def test_report_errors_lists_real_failures_before_one_line_per_down_api(self):
+        stats = stats_outcome(apt=backfill.ApiStats(down=3, blocked="down", code="04"),
+                              rh=backfill.ApiStats(down=3, blocked="down", code="04"),
+                              land=backfill.ApiStats(fetched=20, failed=1, code=None)).stats
+        down = tuple(f"{api} 12210 2026{month}: x failed: HTTP 200, resultCode 04"
+                     for api in ("apt", "rh") for month in ("11", "10", "09"))
+        real = ("land 11500 202611: y failed: HTTP 500",)
+        outcome = backfill.Outcome({}, budget(), stats, down + real)
+        self.assertEqual(backfill.report_errors(outcome), real + (down[0], down[3]))
+        self.assertEqual(backfill.report_errors(outcome, limit=2), real + (down[0],))
+        self.assertEqual(backfill.report_errors(backfill.Outcome({}, budget(), stats, ())), ())
+
+    def test_all_seven_down_is_not_a_failure(self):
+        pairs = {(api, "11110"): 1 for api in backfill.RTMS_APIS}
+        answers = {key: DOWN for api in backfill.RTMS_APIS for key in all_down(api)}
+        caps = {api: 900 for api in backfill.RTMS_APIS}
+        outcome = run(backfill.plan(pairs, WINDOW, set()), CodedFetch(answers), spent=budget(caps=caps))
+        self.assertEqual({s.blocked for s in outcome.stats.values()}, {"down"})
+        self.assertIsNone(backfill.failure_problem(outcome))
+
+
+class DownStateTest(unittest.TestCase):
+    """A15: `down` and `downSince` per API in backfill_state.json."""
+
+    PAIRS = {("apt", "12210"): 1, ("rh", "11500"): 1}
+
+    def state(self, previous, answers=None):
+        answers = all_down("apt") if answers is None else answers
+        outcome = run(backfill.plan(self.PAIRS, WINDOW, set()), CodedFetch(answers))
+        return backfill.state(outcome, self.PAIRS, WINDOW, TODAY.isoformat(), {}, previous)
+
+    def test_first_down_day_is_today(self):
+        state = self.state(None)
+        self.assertEqual((state["apis"]["apt"]["down"], state["apis"]["apt"]["downSince"]), (3, "2026-11-02"))
+        self.assertEqual((state["apis"]["rh"]["down"], state["apis"]["rh"]["downSince"]), (0, None))
+        self.assertEqual(state["apis"]["apt"]["blocked"], "down")
+
+    def test_down_since_is_kept_while_the_api_stays_down(self):
+        previous = {"apis": {"apt": {"blocked": "down", "down": 2, "downSince": "2026-10-30"}}}
+        self.assertEqual(self.state(previous)["apis"]["apt"]["downSince"], "2026-10-30")
+        today = {"apis": {"apt": {"blocked": "down", "downSince": "2026-11-02"}}}
+        self.assertEqual(self.state(today)["apis"]["apt"]["downSince"], "2026-11-02")
+
+    def test_down_since_clears_on_recovery(self):
+        previous = {"apis": {"apt": {"blocked": "down", "down": 2, "downSince": "2026-10-30"}}}
+        state = self.state(previous, answers={})
+        self.assertEqual((state["apis"]["apt"]["down"], state["apis"]["apt"]["downSince"]), (0, None))
+
+    def test_previous_entry_not_down_starts_today(self):
+        for entry in ({"blocked": None, "downSince": "2026-10-30"}, {"blocked": "quota", "downSince": "2026-10-30"},
+                      {"downSince": "2026-10-30"}):
+            self.assertEqual(self.state({"apis": {"apt": entry}})["apis"]["apt"]["downSince"], "2026-11-02", entry)
+
+    def test_old_format_and_garbage_previous_state_load_as_not_down_before(self):
+        old_format = {"apis": {"apt": {"pairs": 1, "months": 12, "cached": 12, "fetched": 2, "failed": 0,
+                                       "deferred": 0, "blocked": None}}, "date": "2026-11-01"}
+        bad_dates = ["2026-11-03", "20261030", "2026-W44-1", "2026-13-01", "2026-10-30T00:00", " 2026-10-30",
+                     "", 20261030, None, True, ["2026-10-30"], {"d": 1}, "２０２６-10-30"]
+        garbage = [None, [], "x", 5, {"apis": []}, {"apis": "apt"}, {"apis": {"apt": "down"}},
+                   {"apis": {"apt": None}}, {"apis": {"apt": {"blocked": ["down"], "downSince": "2026-10-30"}}},
+                   old_format] + [{"apis": {"apt": {"blocked": "down", "downSince": day}}} for day in bad_dates]
+        for previous in garbage:
+            state = self.state(previous)
+            self.assertEqual(state["apis"]["apt"]["downSince"], "2026-11-02", previous)
+            self.assertIsNone(state["apis"]["rh"]["downSince"])
+
+    def test_the_old_state_signature_still_works(self):
+        outcome = run(backfill.plan(self.PAIRS, WINDOW, set()), CodedFetch(all_down("apt")))
+        state = backfill.state(outcome, self.PAIRS, WINDOW, TODAY.isoformat(), {})
+        self.assertEqual(state["apis"]["apt"]["downSince"], "2026-11-02")
 
 
 class RetentionTest(unittest.TestCase):

@@ -4,7 +4,10 @@ collect.py calls `refresh` after normalising (with yesterday's
 `cache/rtms/` from the data branch) and `attach_compare` before the
 day-to-day history. `refresh` raises RtmsFailed when more than 10% of the
 attempted months failed (D29 ②); a failed month otherwise keeps
-yesterday's file. Without a context (tests, Phase 2 behaviour) every item
+yesterday's file. An API that is down for the day (A15, backfill) keeps
+all its months and does not fail the run; `report` adds one
+`rtms down: apt(04,3d) …` line for the workflow (no `failed=` in it: the
+workflow sums those of the per-API lines). Without a context (tests, Phase 2 behaviour) every item
 gets `{"kind": "none"}`. Raw MOLIT rows never reach `v1/`: items only get
 the comparison summary (at most 10 deals).
 """
@@ -73,22 +76,37 @@ def refresh(new_client: Callable[[], ApiClient], items: Iterable, previous: rtms
                            clock, deadlines)
     problem = backfill.failure_problem(outcome)
     if problem:
-        raise RtmsFailed(problem + "; first failures: " + " | ".join(outcome.errors[:3]))
-    state = backfill.state(outcome, pairs, months, today.isoformat(), seen)
+        raise RtmsFailed(problem + "; first failures: " + " | ".join(backfill.failure_errors(outcome)[:3])
+                         + "; per API: " + backfill.api_counts(outcome), backfill.failure_summary(outcome))
+    state = backfill.state(outcome, pairs, months, today.isoformat(), seen, previous_state)
     context = CompareContext(compare.deals_index(outcome.cache), params)
     return RtmsRun(context, outcome.budget, outcome.cache, MappingProxyType(state), outcome)
 
 
+def _down_line(run: RtmsRun) -> list[str]:
+    """A15: `rtms down: apt(04,3d) land(04,1d)` (day 1 = first day of the outage), or nothing."""
+    today = datetime.date.fromisoformat(run.state["date"])
+    parts = []
+    for api in RTMS_APIS:
+        since = run.state["apis"][api]["downSince"]
+        if since:
+            days = (today - datetime.date.fromisoformat(since)).days + 1
+            parts.append(f"{api}({run.outcome.stats[api].code or '-'},{days}d)")
+    return ["rtms down: " + " ".join(parts)] if parts else []
+
+
 def report(run: RtmsRun) -> list[str]:
-    """One log line per API that has pairs (counts only, no URLs)."""
+    """One log line per API that has pairs (counts only, no URLs); `down=N` comes last, after `calls=`."""
     lines = []
     for api in RTMS_APIS:
         entry = run.state["apis"][api]
         if entry["pairs"]:
+            down = f" down={entry['down']}" if entry["down"] else ""
             lines.append(f"rtms {api}: pairs={entry['pairs']} cached={entry['cached']}/{entry['months']} "
                          f"fetched={entry['fetched']} failed={entry['failed']} deferred={entry['deferred']} "
-                         f"blocked={entry['blocked'] or '-'} calls={run.budget.used_of(api)}")
-    lines += [f"rtms error: {error}" for error in run.outcome.errors[:5]]
+                         f"blocked={entry['blocked'] or '-'} calls={run.budget.used_of(api)}{down}")
+    lines += _down_line(run)
+    lines += [f"rtms error: {error}" for error in backfill.report_errors(run.outcome)]
     manifest = rtms_cache.manifest(rtms_cache.render(run.cache))
     lines.append(f"rtms manifest: files={manifest['files']} rows={manifest['rows']} sha256={manifest['sha256']}")
     return lines

@@ -6,6 +6,7 @@ under URL encoding, so both the raw and encoded forms are checked.
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -67,6 +68,13 @@ RTMS_FAILURES = {
     "rtms short page": lambda url, i: ok(rtms_body([rtms_item()], total=5)),
     "rtms result code with URL": lambda url, i: ok(rtms_body([]).replace(
         b"<resultCode>000", b"<resultCode>" + url.encode())),
+    # A16: the gateway's JSON envelope, with the URL echoed in every text field.
+    "rtms JSON envelope echoing the URL": lambda url, i: ok(json.dumps({"OpenAPI_ServiceResponse": {"cmmMsgHeader": {
+        "errMsg": url, "returnAuthMsg": url, "returnReasonCode": "99"}}}).encode()),
+    "rtms JSON envelope with the URL as code": lambda url, i: ok(json.dumps({"OpenAPI_ServiceResponse": {
+        "cmmMsgHeader": {"errMsg": "HTTP_ERROR", "returnReasonCode": url}}}).encode()),
+    "rtms other JSON echoing the URL": lambda url, i: ok(json.dumps({"header": {"resultCode": url,
+                                                                               "resultMsg": url}}).encode()),
 }
 
 
@@ -114,6 +122,20 @@ class SecretLeakTest(unittest.TestCase):
                                                  {"DATA_GO_KR_SERVICE_KEY": FAKE_KEY})
         self.assertEqual(code, 0)
         self.assertIn("blocked=quota", out)
+        for text in FORBIDDEN:
+            self.assertNotIn(text, out + err)
+            self.assertNotIn(text.encode(), files)
+
+    def test_rtms_provider_down_succeeds_without_the_key(self):
+        # A15: every MOLIT API answers the JSON envelope 04 with the URL echoed in its text fields.
+        def down(url, i):
+            return ok(json.dumps({"OpenAPI_ServiceResponse": {"cmmMsgHeader": {
+                "errMsg": url, "returnAuthMsg": url, "returnReasonCode": "04"}}}).encode())
+        code, out, err, files, transport = self.run_case(with_rtms(_onbid_ok, down),
+                                                         {"DATA_GO_KR_SERVICE_KEY": FAKE_KEY})
+        self.assertEqual(code, 0)
+        self.assertIn("rtms down: apt(04,1d)", out)
+        self.assertIn("rtms error: ", out)
         for text in FORBIDDEN:
             self.assertNotIn(text, out + err)
             self.assertNotIn(text.encode(), files)

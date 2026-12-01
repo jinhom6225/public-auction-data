@@ -62,6 +62,13 @@ RTMS_BACKFILL_SECONDS = 40 * 60
 RTMS_STAGE_SECONDS = 50 * 60
 # Review MEDIUM-3: a (API, sgg) pair whose items are gone keeps its months this long.
 PAIR_RETENTION_DAYS = 14
+# A15: a month whose last answer (after the retry) is HTTP 200 + the gateway
+# envelope with one of these codes is "down" (provider outage, e.g. 04
+# HTTP_ERROR). An API whose first RTMS_DOWN_AFTER months of the day (fewer if
+# it has fewer tasks) are all down, with nothing fetched or failed, is down
+# for the day: it keeps yesterday's months and does not fail the run.
+RTMS_DOWN_CODES = frozenset({"04"})
+RTMS_DOWN_AFTER = 3
 
 # D29 (3): fail when the national item count drops more than this versus
 # yesterday. Starting value; fixed after 7 days of totalCount observation

@@ -8,8 +8,13 @@ no DOCTYPE/ENTITY in the decoded text before ElementTree sees them.
 `fetch_month` pages through a month (1000 rows a page, totalCount stable,
 rows must add up), retrying a failed page once. It never raises for API
 trouble: the result says ok / failed / capped (our daily cap, D17) /
-quota (gateway code 22, the provider's own daily limit), so the caller can
-keep yesterday's cache for that month (D29 ②).
+quota (gateway code 22, the provider's own daily limit) / auth (codes
+30-32) / down (HTTP 200 + gateway envelope with a code of RTMS_DOWN_CODES
+after the retry, A15), so the caller can keep yesterday's cache for that
+month (D29 ②). The gateway's error
+envelope (`OpenAPI_ServiceResponse/cmmMsgHeader`) is read in XML and,
+because the client sends `Accept: application/json`, in JSON too (A16);
+any other JSON is refused. Data pages are XML only.
 
 `summarize` keeps only what the comparison needs (research §3.2), drops
 cancelled (`cdealType`) and share (`shareDealingType=지분`) deals, turns
@@ -18,6 +23,7 @@ cancelled (`cdealType`) and share (`shareDealingType=지분`) deals, turns
 
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -27,7 +33,7 @@ from typing import Mapping
 from collector import pnu
 from collector.budget import Budget
 from collector.config import (
-    RTMS_APIS, RTMS_MAX_BYTES, RTMS_MAX_PAGES, RTMS_PAGE_SIZE, RTMS_RETRY_WAIT_SECONDS,
+    RTMS_APIS, RTMS_DOWN_CODES, RTMS_MAX_BYTES, RTMS_MAX_PAGES, RTMS_PAGE_SIZE, RTMS_RETRY_WAIT_SECONDS,
 )
 from collector.errors import ApiError
 from collector.http_client import ApiClient
@@ -86,6 +92,7 @@ _AREA = re.compile(r"[0-9]{1,8}(?:\.[0-9]{1,6})?")
 _INT = re.compile(r"-?[0-9]{1,3}")
 _LAWD = re.compile(r"[0-9]{5}")
 _YM = re.compile(r"[0-9]{4}(0[1-9]|1[0-2])")
+_ERR_MSG = re.compile(r"[A-Z_]{1,40}")      # gateway errMsg shown only in this strict form (A16)
 
 
 @dataclass(frozen=True)
@@ -96,16 +103,42 @@ class Page:
 
 @dataclass(frozen=True)
 class MonthResult:
-    status: str                       # ok | failed | capped | quota | auth
+    status: str                       # ok | failed | capped | quota | auth | down
     rows: tuple[Mapping[str, str], ...]
     budget: Budget
     error: str | None = None
+    code: str | None = None           # result code of the last error (A16)
+
+
+class GatewayError(ApiError):
+    """The data.go.kr gateway envelope (`OpenAPI_ServiceResponse`), XML or JSON."""
 
 
 # XML ---------------------------------------------------------------------
 
 def _refuse(operation: str, reason: str, code: str | None = None) -> ApiError:
     return ApiError(operation, status=200, result_code=code, reason=reason)
+
+
+def _gateway(operation: str, code: object, message: object) -> GatewayError:
+    """Envelope error; errMsg is kept only when it is a plain upper-case word."""
+    shown = isinstance(message, str) and _ERR_MSG.fullmatch(message)
+    reason = f"gateway error ({message})" if shown else "gateway error"
+    return GatewayError(operation, status=200, result_code=_code(code) if isinstance(code, str) else None,
+                        reason=reason)
+
+
+def _json_refusal(text: str, operation: str) -> ApiError:
+    """A16: only the gateway envelope counts in JSON; data pages are XML."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return _refuse(operation, "JSON does not parse")
+    envelope = data.get("OpenAPI_ServiceResponse") if isinstance(data, dict) else None
+    header = envelope.get("cmmMsgHeader") if isinstance(envelope, dict) else None
+    if not isinstance(header, dict):
+        return _refuse(operation, "unexpected JSON body")
+    return _gateway(operation, header.get("returnReasonCode"), header.get("errMsg"))
 
 
 def _decoded(body: bytes, operation: str) -> str:
@@ -115,6 +148,8 @@ def _decoded(body: bytes, operation: str) -> str:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
         raise _refuse(operation, "body is not UTF-8") from None
+    if text.startswith("{"):
+        raise _json_refusal(text, operation)
     if not text.startswith("<"):
         raise _refuse(operation, "body does not start with a tag")
     if _ILLEGAL.search(text):
@@ -152,7 +187,7 @@ def parse_page(body: bytes, operation: str) -> Page:
     except ET.ParseError:
         raise _refuse(operation, "XML does not parse") from None
     if root.tag == "OpenAPI_ServiceResponse":
-        raise _refuse(operation, "gateway error", _code(root.findtext("cmmMsgHeader/returnReasonCode")))
+        raise _gateway(operation, root.findtext("cmmMsgHeader/returnReasonCode"), root.findtext("cmmMsgHeader/errMsg"))
     if root.tag != "response":
         raise _refuse(operation, "unexpected XML root")
     code = (root.findtext("header/resultCode") or "").strip()
@@ -260,11 +295,17 @@ def _page_with_retry(client: ApiClient, api: str, lawd: str, ym: str, page: int,
             return _call_page(client, api, lawd, ym, page), budget
         except ApiError as failure:
             if failure.result_code in QUOTA_CODES or failure.status == QUOTA_STATUS:
-                return MonthResult("quota", (), budget, str(failure)), budget
+                return MonthResult("quota", (), budget, str(failure), failure.result_code), budget
             if failure.result_code in AUTH_CODES:
-                return MonthResult("auth", (), budget, str(failure)), budget
+                return MonthResult("auth", (), budget, str(failure), failure.result_code), budget
             error = failure
-    return MonthResult("failed", (), budget, str(error)), budget
+    status = "down" if _provider_down(error) else "failed"
+    return MonthResult(status, (), budget, str(error), error.result_code if error else None), budget
+
+
+def _provider_down(error: ApiError | None) -> bool:
+    """A15: HTTP 200 + gateway envelope (XML or JSON) + a down code; a <response> 04 is not."""
+    return isinstance(error, GatewayError) and error.status == 200 and error.result_code in RTMS_DOWN_CODES
 
 
 def _page_problem(page: Page, total: int | None) -> str | None:

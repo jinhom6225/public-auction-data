@@ -99,8 +99,9 @@ limit); a page is retried once after 2 seconds.
 
 Failures: a failed month keeps yesterday's file. The run fails (exit 1)
 when more than 10% of the attempted months failed, or more than half of
-one API's. Once failures pass 10% of the planned months, or a thread hits
-a collector bug, every API thread stops calling. Gateway code 22 or HTTP
+one API's (an API that is down for the day is left out, see below). Once
+failures pass 10% of the planned months, or a thread hits a collector
+bug, every API thread stops calling. Gateway code 22 or HTTP
 429 (provider's daily limit — 22 is the expected data.go.kr code, not yet
 observed) stops that API for the day without counting as a failure. Auth
 codes 30–32 (key not registered/expired/not approved) stop that API
@@ -108,8 +109,33 @@ without a retry and count as failed, so the run fails. A pair (API, sgg)
 whose items are gone keeps its cached months for 14 days
 (`backfill_state.json` `pairsLastSeen`), then drops them.
 
+Provider down (plan A15): the gateway's error envelope
+(`OpenAPI_ServiceResponse`) is read in XML and in JSON (the client asks
+for JSON, A16). A month whose last answer, after the retry, is HTTP 200 +
+that envelope + a code in `RTMS_DOWN_CODES` (`config.py`, `{"04"}`) is
+"down". An API whose first `RTMS_DOWN_AFTER` (3) months of the day — fewer
+if it has fewer tasks — are all down, with nothing fetched or failed, is
+down for the day: no more calls, it keeps yesterday's months, it counts
+neither as failed nor as attempted, and the copy is still published (even
+with all seven down). `backfill_state.json` records `down` (months) and
+`downSince` (first day, kept while it stays down, null after recovery).
+Down months next to a fetched or otherwise failed month are ordinary
+failures, and so are down months of an API that was not declared down
+before it stopped for another reason (daily cap, provider limit 22/429,
+deadline, cancelled run). A `<response>` with code 04, a non-200 answer or
+an unreadable body is always an ordinary failure.
+
+Notices (workflow, plan A11): success = `수집 ✅` + summary, plus
+`⚠ 실거래 중단: apt(04, 3일째) …` when an API is down (from the log's
+`rtms down:` line). Failure = `❌ … 수집 실패 (status, trigger)` + run URL,
+with `원인: …` in between when the collector printed its one-line reason
+(`fail: …`, at most 200 characters, key redacted: the per-API counts and
+result code for a real-transaction failure, the error class and message
+otherwise, only the class for a collector bug).
+
 Bodies: at most 2MB, no NUL byte (UTF-16/32 never reach a parser), strict
-UTF-8 starting with `<` (no BOM, no other `encoding=`, no XML-illegal
+UTF-8 starting with `<` (`{` only for the gateway's JSON error envelope,
+never for data; no BOM, no other `encoding=`, no XML-illegal
 control characters), no DOCTYPE/ENTITY in the decoded text, at most 1,000
 rows a page and 10,000 a month (checked on the first page), at most 60
 fields per deal. Reading yesterday's cache is bounded too: 1MB per month

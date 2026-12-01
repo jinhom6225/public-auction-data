@@ -8,7 +8,9 @@
 # Never add `set -x` here (D28). Actions are pinned by commit SHA (verified
 # with `git ls-remote` in the Phase 2 review); Dependabot proposes updates.
 # Every run also (plan A11): a Telegram notice (one-line summary on success,
-# run URL on failure; TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID, skipped if unset)
+# run URL on failure, plus the collector's `fail:` reason when it has one, A16;
+# a ⚠ line on success when a MOLIT API is provider-down, A15;
+# TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID, skipped if unset)
 # and a keepalive job that re-enables this workflow so GitHub's 60-day
 # inactivity pause never kicks in (the D30 monthly commit stays as well).
 name: collect
@@ -103,7 +105,12 @@ jobs:
           fi
 
       # The collector redacts the key from everything it prints; only the
-      # "done:" line and the per-API rtms failure counts reach Telegram.
+      # "done:" line, the per-API rtms failure counts, the collector's
+      # one-line `fail:` reason (A16, at most 200 characters) and its
+      # `rtms down:` line (A15) reach Telegram.
+      # Outputs are written whether the collector passed or not; the step
+      # then exits with the collector's own code, so a failure still skips
+      # Validate and Publish.
       - name: Collect
         id: collect
         if: steps.retry.outputs.skip != 'true'
@@ -113,20 +120,33 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/collect.log"
+          # The log holds the collector's ::add-mask:: lines (key forms); the
+          # key must not outlive this step on any path (D28).
+          trap 'rm -f "$log"' EXIT
           started=$(date +%s)
           if [ "$PREV_MODE" = "prev" ]; then
-            python3 -m collector.collect --out out --prev prev 2>&1 | tee "$log"
+            mode=(--prev prev)
           else
-            python3 -m collector.collect --out out --first-run 2>&1 | tee "$log"
+            mode=(--first-run)
           fi
-          done_line=$(grep -m1 '^done: ' "$log" | sed 's/^done: //' || true)
-          rtms_failed=$( { grep -o '^rtms [a-z]*: .* failed=[0-9]*' "$log" || true; } \
+          set +e
+          python3 -m collector.collect --out out "${mode[@]}" 2>&1 | tee "$log"
+          code=${PIPESTATUS[0]}
+          set -e
+          # grep -a: a stray NUL in the collector's error output must not turn
+          # the log into "Binary file matches" (code review LOW).
+          done_line=$(grep -a -m1 '^done: ' "$log" | sed 's/^done: //' || true)
+          rtms_failed=$( { grep -a -o '^rtms [a-z]*: .* failed=[0-9]*' "$log" || true; } \
             | sed 's/.*failed=//' | awk '{s+=$1} END {print s+0}')
+          reason=$( { grep -a -m1 '^fail: ' "$log" || true; } | sed 's/^fail: //')
+          down=$( { grep -a -m1 '^rtms down: ' "$log" || true; } | sed 's/^rtms down: //')
           minutes=$(( ($(date +%s) - started + 59) / 60 ))
-          echo "summary=$done_line rtmsFailed=$rtms_failed minutes=$minutes" >> "$GITHUB_OUTPUT"
-          # The log holds the collector's ::add-mask:: lines (key forms); the
-          # key must not outlive this step (D28).
-          rm -f "$log"
+          {
+            echo "summary=$done_line rtmsFailed=$rtms_failed minutes=$minutes"
+            echo "reason=${reason:0:200}"
+            echo "down=${down:0:200}"
+          } >> "$GITHUB_OUTPUT"
+          exit "$code"
 
       - name: Validate output
         if: steps.retry.outputs.skip != 'true'
@@ -185,11 +205,20 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATUS: ${{ job.status }}
           SUMMARY: ${{ steps.collect.outputs.summary }}
+          REASON: ${{ steps.collect.outputs.reason }}
+          DOWN: ${{ steps.collect.outputs.down }}
           TRIGGER: ${{ github.event_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ "$STATUS" = "success" ]; then
             text="$(printf 'public-auction-data 수집 ✅\n%s\n실행: %s' "${SUMMARY:-요약 없음}" "$TRIGGER")"
+            if [ -n "$DOWN" ]; then
+              # apt(04,3d) land(04,1d) -> apt(04, 3일째) land(04, 1일째)
+              down_text=$(printf '%s' "$DOWN" | sed -E 's/,([0-9]+)d\)/, \1일째)/g')
+              text="$(printf '%s\n⚠ 실거래 중단: %s' "$text" "$down_text")"
+            fi
+          elif [ -n "$REASON" ]; then
+            text="$(printf '❌ public-auction-data 수집 실패 (%s, %s)\n원인: %s\n%s' "$STATUS" "$TRIGGER" "$REASON" "$RUN_URL")"
           else
             text="$(printf '❌ public-auction-data 수집 실패 (%s, %s)\n%s' "$STATUS" "$TRIGGER" "$RUN_URL")"
           fi
